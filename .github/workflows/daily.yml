@@ -2,9 +2,9 @@ name: ZEEHO 每日自动化
 
 on:
   schedule:
-    # 每天 4 点（北京时间）= 20:00 UTC
+    # 每天 0 点（北京时间）= 16:00 UTC
     # GitHub Actions 的 cron 使用 UTC 时区
-    - cron: "0 20 * * *"
+    - cron: "0 16 * * *"
   workflow_dispatch:
     inputs:
       mode:
