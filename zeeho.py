@@ -32,7 +32,8 @@ ZEEHO 极核 · 每日自动化（先签到，后互动）
 ZEEHO_TOKENS       : <token>:<userId>，多账号用 @ 分隔。纯 token 也能跑
 ZEEHO_POST_ID      : 可选。指定已有动态 ID 或分享链接；填了就只点赞不删帖
 ZEEHO_POST_CONTENT : 可选。临时帖内容，默认「开心的一天」
-INTERACT_STEPS     : 可选。逗号分隔 publish,like,share,delete
+INTERACT_STEPS     : 可选。逗号分隔 publish,like,comment,share,delete
+ZEEHO_COMMENT_CONTENT : 可选。设置后才启用评论；默认不评论
 ENABLE_COMMUNITY_LIKE : 设为 1，拿不到动态时才去赞推荐流热门帖（默认关闭）
 
 用法
@@ -45,16 +46,16 @@ ENABLE_COMMUNITY_LIKE : 设为 1，拿不到动态时才去赞推荐流热门帖
 """
 import os, re, sys, ssl, json, time, uuid, base64, random, hashlib, argparse, http.client, urllib.parse, urllib.request, urllib.error
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 # ============================================================================
 # 通用
 # ============================================================================
 TIMEOUT = 20
 MAX_RETRY = 2
+# 使用系统 CA 并验证主机名；不要关闭 TLS 证书校验。
 CTX = ssl.create_default_context()
-CTX.check_hostname = False
-CTX.verify_mode = ssl.CERT_NONE
 SUMMARY_FILE = os.environ.get("GITHUB_STEP_SUMMARY", "")
 
 
@@ -76,7 +77,8 @@ def today_str() -> str:
 
 
 def month_str() -> str:
-    return today_str()[:7]
+    y, m, _ = today_str().split("-")
+    return "%s-%d" % (y, int(m))
 
 
 def nap(a: int = 2, b: int = 4):
@@ -106,10 +108,14 @@ H5_HOST = "h5.zeehoev.com"
 H5_APP_ID = "AiTXmBrm"
 H5_APP_SECRET = "70c2c7458ab88ca9504ad0521f170075bc91f2f7"
 H5_UA = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+#ZEEHO_UA_TEMPLATE = (
+#    "zeeho/{ver} (Android; {model}; Android {os}; Scale/3.00) "
+#    "deviceId={DEVICE_ID} channel=official"
+#)
 ZEEHO_UA_TEMPLATE = (
-    "zeeho/{ver} (Android; {model}; Android {os}; Scale/3.00) "
-    "deviceId={DEVICE_ID} channel=official"
+    "MOBILE|Android|13|ZEEHO_APP|2.6.20|Redmin 23054RA19C|393*895|{DEVICE_ID}|AndroidOS"
 )
+
 PATH_BASE_INFO = "/cfmotoservermine/baseInfo"
 PATH_SIGNIN = "/cfmotoservermine/H5/signin"
 PATH_SIGNIN_INFO = "/cfmotoservermine/H5/signin/info"
@@ -134,16 +140,19 @@ def h5_sign(query_str: str, body_str: str):
 
 def h5_headers(token: str, query_str: str, body_str: str) -> Dict[str, str]:
     sign, nonce, ts = h5_sign(query_str, body_str)
+    ua = ZEEHO_UA_TEMPLATE.replace("{DEVICE_ID}", str(uuid.uuid4()).upper())
     return {
         "Content-Type": "application/json;charset=UTF-8",
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh-Hans;q=0.9",
         "Origin": "https://" + H5_HOST,
         "Referer": "https://%s/activity/signin" % H5_HOST,
-        "User-Agent": H5_UA,
-        "Zeeho-User-Agent": ZEEHO_UA_TEMPLATE.replace("{DEVICE_ID}", str(uuid.uuid4()).upper())
-                                             .replace("{ver}", "3.0.5").replace("{model}", "Pixel 7")
-                                             .replace("{os}", "13"),
+#        "User-Agent": H5_UA,
+        "User-Agent": ua,
+        "Zeeho-User-Agent": ua,
+#        "Zeeho-User-Agent": ZEEHO_UA_TEMPLATE.replace("{DEVICE_ID}", str(uuid.uuid4()).upper())
+#                                             .replace("{ver}", "3.0.5").replace("{model}", "Pixel 7")
+#                                             .replace("{os}", "13"),
         "Authorization": "Bearer " + token,
         "Cfmoto-X-Sign": sign,
         "Cfmoto-X-Sign-Type": "0",
@@ -186,10 +195,12 @@ def h5_call(path: str, method: str, token: str, query: Optional[Dict[str, Any]] 
 
 
 def h5_retry(path, method, token, query=None, body=None, dry_run=False) -> ApiResponse:
-    for attempt in range(MAX_RETRY + 1):
+    # GET 可安全重试；签到 POST 可能已在服务端成功但响应丢失，禁止自动重放。
+    attempts = MAX_RETRY + 1 if method.upper() == "GET" else 1
+    for attempt in range(attempts):
         res = h5_call(path, method, token, query, body, dry_run)
         bad = res.status == 0 or res.status >= 500 or res.json is None
-        if not bad or attempt >= MAX_RETRY:
+        if not bad or attempt >= attempts - 1:
             return res
         log("    第 %d 次重试…" % (attempt + 1))
         time.sleep(2)
@@ -229,9 +240,10 @@ P_PUBLISH = "/v1.0/social/cfmotoserversocial/commonArticle"
 P_SHARE = "/v1.0/social/cfmotoserversocial/article/share/{pid}"
 P_DELETE = "/v1.0/social/cfmotoserversocial/commonArticle/deleteArticle"
 P_ADJUST_SHARE = "/v1.0/mine/cfmotoservermine/integral/adjustByShare"
+P_COMMENT = "/v1.0/social/cfmotoserversocial/commentInfo"
 
 DEFAULT_CONTENT = "开心的一天"
-ALL_STEPS = ("publish", "like", "share", "delete")
+ALL_STEPS = ("publish", "like", "comment", "share", "delete")
 
 
 def app_nonce(ts: str) -> str:
@@ -263,7 +275,8 @@ def app_call(method: str, path: str, token: str, uid: str = "",
         "Content-Type": "application/json;charset=UTF-8",
         "Accept-Language": "zh-CN",
         "Authorization": "Bearer " + token,
-        "User-Agent": APP_UA,
+#        "User-Agent": APP_UA,
+        "User-Agent": ZEEHO_UA_TEMPLATE.replace("{DEVICE_ID}", str(uuid.uuid4()).upper()),
         "user_id": str(uid or ""),
         "interfaceversion": "2",
         "cfmoto-x-param": param,
@@ -282,18 +295,22 @@ def app_call(method: str, path: str, token: str, uid: str = "",
         return 200, {"code": OK_CODE, "message": "dry-run", "data": {}}
 
     payload = body_str.encode("utf-8") if (method != "GET" and body_str) else None
-    for attempt in range(MAX_RETRY + 1):
+    attempts = MAX_RETRY + 1 if method.upper() == "GET" else 1
+    for attempt in range(attempts):
+        conn = None
         try:
             conn = http.client.HTTPSConnection(APP_HOST, timeout=TIMEOUT, context=CTX)
             conn.request(method, url, body=payload, headers=headers)
             r = conn.getresponse()
-            txt = r.read().decode("utf-8", "ignore")
-            conn.close()
+            txt = r.read().decode("utf-8", "replace")
             return r.status, parse_body(txt)
         except Exception as e:
-            if attempt >= MAX_RETRY:
+            if attempt >= attempts - 1:
                 return -1, {"code": "-1", "message": "网络异常: %s" % e}
             time.sleep(2)
+        finally:
+            if conn:
+                conn.close()
 
 
 # ============================================================================
@@ -411,7 +428,11 @@ class SigninResult:
     msg: str = ""
     net_fail: bool = False
     token_expired: bool = False
+    sign_count: Any = None
+    blind_box_score: Any = None
+    blind_box_msg: str = ""
     tag: str = ""
+    status_only: bool = False
 
 
 def fetch_calendar(token: str, dry_run: bool = False) -> Dict[str, Any]:
@@ -438,8 +459,101 @@ def fetch_calendar(token: str, dry_run: bool = False) -> Dict[str, Any]:
     return {"today_score": today_score, "month_signed": signed}
 
 
+def previous_month_str() -> str:
+    y, m, _ = map(int, today_str().split("-"))
+    if m == 1:
+        return "%d-12" % (y - 1)
+    return "%d-%d" % (y, m - 1)
+
+
+def fetch_sign_record(token: str, dry_run: bool = False) -> Dict[str, Any]:
+    """读取本月与上月签到明细；按真实日期连续性计算连签。"""
+    def fetch(month):
+        return h5_retry(PATH_SIGNIN_INFO, "GET", token, {"month": month}, dry_run=dry_run)
+
+    current = fetch(month_str())
+    if not current.json or not is_ok(current.json):
+        return {}
+    previous = fetch(previous_month_str())
+    cur_data = current.json.get("data") or {}
+    prev_data = (previous.json or {}).get("data") or {}
+    cur_rows = cur_data.get("nowSignDetailVos") or []
+    prev_rows = prev_data.get("nowSignDetailVos") or []
+    if not isinstance(cur_rows, list):
+        cur_rows = []
+    if not isinstance(prev_rows, list):
+        prev_rows = []
+
+    def row_date(item):
+        raw = str(item.get("createDate") or "")[:10]
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            return None
+
+    def signed(item):
+        try:
+            return int(item.get("signStatue")) in (3, 5)
+        except (TypeError, ValueError):
+            return False
+
+    today = date.fromisoformat(today_str())
+    by_date = {}
+    for item in prev_rows + cur_rows:
+        if not isinstance(item, dict):
+            continue
+        day = row_date(item)
+        if day:
+            # 同一天如有多条记录，只要有一条是成功状态就视为已签到。
+            if day not in by_date or signed(item):
+                by_date[day] = item
+
+    streak = 0
+    expected = today
+    while expected in by_date and signed(by_date[expected]):
+        streak += 1
+        expected -= timedelta(days=1)
+
+    today_entry = by_date.get(today, {})
+    prize = today_entry.get("integralScore")
+    if prize in (None, ""):
+        prize = cur_data.get("integral", 0)
+    month_signed = sum(1 for item in cur_rows
+                       if isinstance(item, dict) and row_date(item)
+                       and row_date(item).year == today.year
+                       and row_date(item).month == today.month and signed(item))
+    return {
+        "count": streak,
+        "prize": prize,
+        "prizes": cur_data.get("signCount", 0),
+        "signPrizeDate": str(cur_data.get("signPrizeDate") or ""),
+        "today_score": prize,
+        "month_signed": month_signed,
+    }
+
+
+def do_lottery(token: str, dry_run: bool = False) -> Tuple[int, Dict[str, Any]]:
+    """按 JS 版接口 GET /H5/signin/lottery?boxType=0 尝试开盲盒。"""
+    res = h5_retry("/cfmotoservermine/H5/signin/lottery", "GET", token,
+                   {"boxType": "0"}, dry_run=dry_run)
+    data = res.json or {}
+    code = str(data.get("code") or "")
+    if code == "10000":
+        prize = data.get("data") or {}
+        if isinstance(prize, dict):
+            prize = prize.get("signPrizesVO") or prize
+            value = prize.get("integral") or prize.get("integralScore") or 0
+        else:
+            value = 0
+        try:
+            return int(float(value)), data
+        except (TypeError, ValueError):
+            return 0, data
+    return 0, data
+
+
 def do_signin(acc: Account, status_only=False, dry_run=False) -> SigninResult:
-    r = SigninResult(tag=acc.tag)
+    r = SigninResult(tag=acc.tag, status_only=status_only)
 
     # 1) 用户信息（顺便拿昵称；此接口不需要 user_id 头）
     r1 = h5_retry(PATH_BASE_INFO, "GET", acc.token, dry_run=dry_run)
@@ -458,37 +572,49 @@ def do_signin(acc: Account, status_only=False, dry_run=False) -> SigninResult:
 
     # 2) 查状态，判断今天是否已签
     r2 = h5_retry(PATH_SIGNIN, "GET", acc.token, dry_run=dry_run)
-    if r2.json and is_ok(r2.json):
-        r.days = pick(r2.json, "data.continueDays")
-        if str(pick(r2.json, "data.lastTime") or "").startswith(today_str()):
-            r.ok = r.dup = True
-            r.msg = "今日已签到"
-            return r
+    if not r2.json or not is_ok(r2.json):
+        r.net_fail = True
+        r.msg = "签到状态查询失败，出于安全考虑不提交签到请求"
+        return r
+    r.days = pick(r2.json, "data.continueDays")
+    if str(pick(r2.json, "data.lastTime") or "").startswith(today_str()):
+        r.ok = r.dup = True
+        r.msg = "今日已签到"
+        return r
 
     if status_only:
         r.ok = True
-        r.msg = "未签到（连签 %s 天）" % r.days if r.days is not None else "未签到"
+        r.msg = "未签到"
         return r
 
     # 3) 执行签到。返回码不可信（新签/重签都可能 10000），一律回查
-    r3 = h5_retry(PATH_SIGNIN, "POST", acc.token, dry_run=dry_run)
+    # 与 JS 版保持一致：签名和实际请求体都使用 JSON 空对象 "{}"。
+    # POST 不做自动重放；即使响应超时/非 JSON，也先回查服务端状态。
+    r3 = h5_retry(PATH_SIGNIN, "POST", acc.token, body={}, dry_run=dry_run)
     post_code = str(r3.json.get("code")) if (r3.json and r3.json.get("code") is not None) else ""
     post_msg = (r3.json.get("message") or r3.json.get("msg") or "") if r3.json else ""
-    if r3.json is None:
-        r.msg = "HTTP %s 返回非 JSON" % r3.status
-        return r
 
-    # 4) 回查
+    # 4) 回查：POST 响应丢失时，避免误判失败或重复提交签到。
     r4 = h5_retry(PATH_SIGNIN, "GET", acc.token, dry_run=dry_run)
-    if r4.json:
+    if r4.json and is_ok(r4.json):
         r.days = pick(r4.json, "data.continueDays")
-    if str(pick(r4.json, "data.lastTime") or "").startswith(today_str()):
+    if r4.json and str(pick(r4.json, "data.lastTime") or "").startswith(today_str()):
         r.ok = True
-        r.msg = "签到成功" if (post_code == "" or post_code in OK_CODES) else "今日已签到"
-        r.dup = post_code not in ("",) and post_code not in OK_CODES
+        if r3.json is None:
+            r.msg = "签到成功（POST 响应异常，但状态已确认）"
+        else:
+            r.msg = "签到成功" if (post_code == "" or post_code in OK_CODES) else "今日已签到"
+        r.dup = bool(post_code and post_code not in OK_CODES)
         return r
 
-    r.msg = "签到未生效：%s%s" % (post_msg or "未知", (" (code %s)" % post_code) if post_code else "")
+    if not r4.json or not is_ok(r4.json):
+        r.net_fail = True
+        r.msg = "签到请求已发出，但状态回查失败；为避免重复签到，本次不重试 POST"
+        if r3.json is None:
+            r.msg += "（POST HTTP %s 未返回有效 JSON）" % r3.status
+        return r
+
+    r.msg = "签到未生效：%s%s" % (post_msg or ("HTTP %s" % r3.status if r3.status else "未知"), (" (code %s)" % post_code) if post_code else "")
     if post_code in PERMIT_CODES or "permit error" in str(post_msg).lower():
         r.msg += "\n     服务端接口凭证已变更，请更新 H5 的 APP_ID / APP_SECRET"
     return r
@@ -504,6 +630,7 @@ class InteractResult:
     liked: bool = False
     shared: bool = False
     deleted: bool = False
+    commented: bool = False
     postId: str = ""
     score: Any = None
     score_after: Any = None
@@ -531,16 +658,25 @@ def fetch_score(token: str, uid: str):
         v = d.get("data")
         if isinstance(v, dict):
             for k in ("score", "totalIntegral", "integral", "usableIntegral"):
-                if isinstance(v.get(k), int):
-                    return v[k]
-        elif isinstance(v, int):
-            return v
+                if v.get(k) not in (None, ""):
+                    try:
+                        return int(float(v[k]))
+                    except (TypeError, ValueError):
+                        pass
+        elif v not in (None, ""):
+            try:
+                return int(float(v))
+            except (TypeError, ValueError):
+                pass
     if uid:
         st2, d2 = app_call("GET", P_SETTING.format(uid=uid), token, uid)
         if st2 == 200 and isinstance(d2.get("data"), dict):
             s = d2["data"].get("score")
-            if isinstance(s, int):
-                return s
+            if s not in (None, ""):
+                try:
+                    return int(float(s))
+                except (TypeError, ValueError):
+                    pass
     return None
 
 
@@ -589,6 +725,8 @@ def pick_post_id(data, uid=""):
                 pid = extract_id(it)
                 if pid:
                     return pid
+        # 已知账号 ID 却没有匹配本人记录时，不能退回列表首条（可能是他人动态）。
+        return None
     for it in rows:
         pid = extract_id(it)
         if pid:
@@ -614,10 +752,11 @@ def do_interact(acc: Account, steps, allow_community=False, forced_post=None,
         body = {"postSubInfo": {"topicList": []}, "topicid": "", "postcontent": content}
         st, d = app_call("POST", P_PUBLISH, token, uid, None, body, dry_run)
         if st == 200 and str(d.get("code")) == OK_CODE:
-            self_published = True
             res.published = True
             post = extract_id(d.get("data"))
-            res.detail.append("[发帖] %s%s" % (content, (" id=%s" % post) if post else ""))
+            # 发帖响应必须明确给出 ID，才能把它标记为本次创建并允许删除。
+            self_published = bool(post)
+            res.detail.append("[发帖] %s%s" % (content, (" id=%s" % post) if post else "（响应未返回动态 ID，禁止自动删除）"))
         else:
             res.detail.append("[发帖] 失败: %s" % d.get("message", "HTTP %s" % st))
         nap()
@@ -668,6 +807,19 @@ def do_interact(acc: Account, steps, allow_community=False, forced_post=None,
             res.err = "Token 失效(%s)，请重新抓取" % (code or st)
         nap()
 
+    # ---- 可选评论（默认关闭；评论不计积分）----
+    if "comment" in steps:
+        comment_text = os.environ.get("ZEEHO_COMMENT_CONTENT", "").strip()
+        if comment_text:
+            stc, dc = app_call("POST", P_COMMENT, token, uid, None,
+                               {"postid": str(post), "userId": str(uid),
+                                "comments": comment_text, "sendTos": "[\\n\\n]"}, dry_run)
+            res.commented = stc == 200 and str(dc.get("code")) == OK_CODE
+            res.detail.append("[评论] -> %s" % ("成功" if res.commented else dc.get("message", "失败")))
+        else:
+            res.detail.append("[评论] 跳过：未设置 ZEEHO_COMMENT_CONTENT")
+        nap()
+
     # ---- 5) 分享 + 领积分 ----
     if "share" in steps:
         st, d = app_call("PUT", P_SHARE.format(pid=post), token, uid, None, None, dry_run)
@@ -681,8 +833,8 @@ def do_interact(acc: Account, steps, allow_community=False, forced_post=None,
 
     # ---- 6) 删除本次临时帖 ----
     if "delete" in steps:
-        if not self_published:
-            res.detail.append("[删帖] 跳过：目标是既有动态，不是本次创建的")
+        if not self_published or not post:
+            res.detail.append("[删帖] 跳过：无法确认目标是本次创建的动态")
         else:
             nap()
             st, d = app_call("DELETE", P_DELETE, token, uid,
@@ -713,23 +865,27 @@ def write_summary(rows: List[Dict[str, Any]]) -> None:
             return "—"
         if s.dup:
             return "已签"
+        if s.status_only and s.ok:
+            return "未签到"
         return "成功" if s.ok else "失败"
 
     lines = [
         "## ZEEHO 极核 · 每日自动化（先签到，后互动）",
         "",
-        "| 账号 | 签到 | 连签 | 今日积分 | 发帖 | 点赞 | 分享 | 删除 | 积分余额 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 账号 | 签到 | 连签 | 今日积分 | 盲盒 | 发帖 | 点赞 | 评论 | 分享 | 删除 | 积分余额 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in rows:
         s, i = row.get("signin"), row.get("interact")
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             row["tag"],
             signin_cell(s),
             (s.days if s and s.days is not None else "—"),
             (s.today_score if s and s.today_score is not None else "—"),
+            (s.blind_box_score if s and s.blind_box_score is not None else "—"),
             (tick(i and i.published) if i else "—"),
             (tick(i and i.liked) if i else "—"),
+            (tick(i and i.commented) if i else "—"),
             (tick(i and i.shared) if i else "—"),
             (tick(i and i.deleted) if i else "—"),
             ("%s → %s" % (i.score, i.score_after)) if (i and i.score_after is not None) else "—",
@@ -781,7 +937,7 @@ def main() -> int:
     ap.add_argument("--interact-only", action="store_true", help="只互动")
     ap.add_argument("--status-only", action="store_true", help="只查状态，不执行")
     ap.add_argument("--dry-run", action="store_true", help="打印请求详情，不真正发送")
-    ap.add_argument("--steps", default="", help="逗号分隔: publish,like,share,delete")
+    ap.add_argument("--steps", default="", help="逗号分隔: publish,like,comment,share,delete")
     ap.add_argument("--content", default="", help="发帖内容")
     ap.add_argument("--keep", action="store_true", help="发完帖不删除")
     ap.add_argument("--post-id", default="", help="指定要点赞的动态 ID，跳过发帖与查询")
@@ -833,8 +989,9 @@ def main() -> int:
     content = a.content or os.environ.get("ZEEHO_POST_CONTENT", "") or DEFAULT_CONTENT
     allow_community = a.community or os.environ.get("ENABLE_COMMUNITY_LIKE", "") in ("1", "true", "yes")
 
+    # status-only 只查询签到状态，不能继续执行互动任务
     do_signin_phase = not a.interact_only
-    do_interact_phase = not a.signin_only
+    do_interact_phase = not (a.signin_only or a.status_only)
 
     log("共 %d 个账号 | 签到:%s 互动:%s" % (
         len(accs), "开" if do_signin_phase else "关", "开" if do_interact_phase else "关"))
@@ -863,11 +1020,32 @@ def main() -> int:
             if sr.days is not None:
                 extra.append("连签 %s 天" % sr.days)
             if not a.status_only and sr.ok:
-                cal = fetch_calendar(acc.token)
-                if cal:
-                    sr.today_score, sr.month_signed = cal.get("today_score"), cal.get("month_signed")
+                # 一次读取本月、上月记录；复用本月数据，避免重复请求签到日历接口。
+                record = fetch_sign_record(acc.token)
+                if record:
+                    sr.sign_count = record.get("count")
+                    if sr.days is None:
+                        sr.days = record.get("count")
+                    sr.today_score = record.get("today_score", record.get("prize"))
+                    sr.month_signed = record.get("month_signed")
+                    today = today_str()
+                    prize_date = str(record.get("signPrizeDate") or "")
+                    prize_count = record.get("prizes") or 0
+                    try:
+                        prize_count = int(prize_count)
+                    except (TypeError, ValueError):
+                        prize_count = 0
+                    # 与 JS 版一致：服务端明确标记今日可开盒，或无日期字段时累计次数达到 30。
+                    if prize_date == today or (not prize_date and prize_count >= 30):
+                        box_score, box_data = do_lottery(acc.token)
+                        sr.blind_box_score = box_score
+                        sr.blind_box_msg = str(box_data.get("message") or box_data.get("code") or "")
+                        log("  [盲盒] %s" % (("获得 %s 积分" % box_score) if box_score else
+                                               (sr.blind_box_msg or "未获得奖励/今日不可开")))
             if sr.today_score not in (None, ""):
                 extra.append("今日 +%s 积分" % sr.today_score)
+            if sr.blind_box_score not in (None, 0, ""):
+                extra.append("盲盒 +%s 积分" % sr.blind_box_score)
             if sr.month_signed is not None:
                 extra.append("本月已签 %s 天" % sr.month_signed)
             log("  [签到] %s%s" % (sr.msg, ("（%s）" % " · ".join(extra)) if extra else ""))
@@ -878,6 +1056,9 @@ def main() -> int:
             if sr and sr.token_expired:
                 log("  [互动] 跳过：签到已提示 Token 失效，不再重复请求")
                 ir = InteractResult(err="Token 失效，未执行互动")
+            elif sr and sr.net_fail:
+                log("  [互动] 跳过：签到阶段网络/状态查询失败，避免在状态不明时继续执行互动")
+                ir = InteractResult(err="签到阶段网络/状态查询失败，未执行互动")
             else:
                 ir = do_interact(acc, steps, allow_community,
                                  forced_post=pids[i - 1] or None, content=content)
@@ -898,19 +1079,27 @@ def main() -> int:
             time.sleep(wait)
 
     # ---- 汇总 ----
-    sign_ok = sum(1 for r in rows if r["signin"] and r["signin"].ok)
+    sign_ok = sum(1 for r in rows if r["signin"] and r["signin"].ok
+                  and (not a.status_only or r["signin"].dup))
     sign_total = sum(1 for r in rows if r["signin"])
     inter_ok = sum(1 for r in rows if r["interact"] and any(
         [r["interact"].published, r["interact"].liked, r["interact"].shared]))
 
     log("")
     log("=" * 72)
-    log("完成：签到 %d/%d · 互动有产出 %d/%d" % (sign_ok, sign_total, inter_ok, len(accs)))
+    if a.status_only:
+        checked = sum(1 for r in rows if r["signin"] and r["signin"].ok)
+        log("完成：状态查询成功 %d/%d · 今日已签到 %d/%d" % (checked, sign_total, sign_ok, sign_total))
+    else:
+        log("完成：签到 %d/%d · 互动有产出 %d/%d" % (sign_ok, sign_total, inter_ok, len(accs)))
     for r in rows:
         s, i2 = r["signin"], r["interact"]
         parts = []
         if s:
-            parts.append("签到 %s" % ("✅" if s.ok else "❌"))
+            if a.status_only:
+                parts.append("今日已签到" if s.dup else ("今日未签到" if s.ok else "状态查询失败"))
+            else:
+                parts.append("签到 %s" % ("✅" if s.ok else "❌"))
         if i2:
             parts.append("发帖%s 点赞%s 分享%s" % ("✓" if i2.published else "×",
                                                 "✓" if i2.liked else "×",
@@ -925,7 +1114,10 @@ def main() -> int:
         line = r["tag"] + ": "
         seg = []
         if s:
-            seg.append("签到 " + ("成功" if s.ok else "失败"))
+            if a.status_only:
+                seg.append("状态 " + ("已签到" if s.dup else ("未签到" if s.ok else "查询失败")))
+            else:
+                seg.append("签到 " + ("成功" if s.ok else "失败"))
             if s.days is not None:
                 seg.append("连签%s天" % s.days)
         if i2:
@@ -935,7 +1127,10 @@ def main() -> int:
         body.append(line + " ".join(seg))
     notify("ZEEHO 极核 · 每日自动化", "\n".join(body))
 
-    bad = (sign_total and sign_ok < sign_total) or (inter_ok < len(accs) if do_interact_phase else False)
+    if a.status_only:
+        bad = any(r["signin"] and (r["signin"].net_fail or r["signin"].token_expired) for r in rows)
+    else:
+        bad = (sign_total and sign_ok < sign_total) or (inter_ok < len(accs) if do_interact_phase else False)
     return 0 if not bad else 2
 
 
